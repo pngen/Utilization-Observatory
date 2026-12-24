@@ -15,7 +15,11 @@ option(UO_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 
 if(UO_ENABLE_ASAN AND MSVC)
     add_compile_options(/fsanitize=address /Zi)
-    add_link_options(/fsanitize=address)
+    add_link_options(/fsanitize=address /INCREMENTAL:NO)
+endif()
+
+if(UO_BUILD_TESTS)
+    enable_testing()
 endif()
 
 add_library(utilization_observatory
@@ -31,6 +35,9 @@ target_include_directories(utilization_observatory PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+
+find_package(Threads REQUIRED)
+target_link_libraries(utilization_observatory PUBLIC Threads::Threads)
 
 if(MSVC)
     target_compile_options(utilization_observatory PRIVATE /W4 /WX /permissive-)
@@ -51,7 +58,6 @@ if(UO_BUILD_DISTRIBUTED AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dist/CMakeLists.
     add_subdirectory(dist)
 endif()
 if(UO_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
-    enable_testing()
     add_subdirectory(tests)
 endif()
 if(UO_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")

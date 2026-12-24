@@ -36,7 +36,7 @@ public:
         std::size_t max_observations{1000000};
         std::size_t max_sources{4096};
         std::size_t max_devices{1024};
-        std::size_t max_open_intervals{4096};
+        std::size_t max_open_intervals{4096};     // per device
         std::size_t dedup_capacity{1048576};
         std::size_t max_events_per_query{200000};
         // The observatory's own coordinator epoch and generation.
@@ -44,7 +44,8 @@ public:
         ObservatoryGeneration generation{ObservatoryGeneration(1)};
     };
 
-    explicit UtilizationObservatory(Config cfg = Config{});
+    UtilizationObservatory();
+    explicit UtilizationObservatory(Config cfg);
     UtilizationObservatory(Config cfg, std::shared_ptr<MonotonicClock> clock);
     ~UtilizationObservatory();
 
@@ -53,7 +54,8 @@ public:
     UtilizationObservatory(UtilizationObservatory&&) noexcept;
     UtilizationObservatory& operator=(UtilizationObservatory&&) noexcept;
 
-    // Source lifecycle.
+    // Source lifecycle. A source that is lost, replaced or of an earlier epoch comes back
+    // with a fresh boot (or a later generation); a boot that was replaced never does.
     Status register_source(SourceInfo& info);
     Status mark_source_connected(SourceId id, Tick t);
     Status mark_source_disconnected(SourceId id, Tick t);
@@ -76,7 +78,7 @@ public:
 
     // Persistence / replay / digest.
     Status save(const std::string& path) const;
-    Status load(const std::string& path);
+    Status load(const std::string& path);   // a file that cannot be replayed changes nothing
     std::uint64_t canonical_digest() const;
     ReplayResult replay(const std::string& path) const;
 
@@ -97,10 +99,12 @@ public:
     ObservatoryHealth health() const;
 
     CoordinatorEpoch epoch() const noexcept;
+    // Every source has to establish itself again under the new epoch.
     void advance_epoch();
 
 private:
     Status ingest_locked(const Observation& obs);
+    CapacityState capacity_at(DeviceId dev, Tick t) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     Config cfg_;

@@ -1,73 +1,102 @@
 // Utilization Observatory : real RTX 5090 / CUDA / NVML proof (paths A-F).
-// Copyright 2026 Summon Software Labs. Apache-2.0.
+// Exit codes: 0 pass, 1 fail, 2 no accelerator. Copyright 2026 Summon Software Labs. Apache-2.0.
 #include "uo/observatory.hpp"
 #include "uo/source.hpp"
 #include "uo/time.hpp"
 #include "uo/view.hpp"
 #include "nvml_util.hpp"
 
-#include <chrono>
+#include <algorithm>
 #include <cstdio>
-#include <thread>
 #include <vector>
 
 extern "C" int uo_cuda_device_count();
 extern "C" const char* uo_cuda_device_name(int index);
 extern "C" bool uo_cuda_alloc(void** ptr, size_t bytes);
-extern "C" void uo_cuda_free(void* ptr);
+extern "C" bool uo_cuda_free(void* ptr);
+extern "C" size_t uo_cuda_held_bytes();
 extern "C" bool uo_cuda_sync();
+extern "C" bool uo_cuda_fill(void* ptr, int value, size_t bytes);
+extern "C" bool uo_cuda_holds(const void* ptr, int value, size_t bytes);
 extern "C" double uo_cuda_run_busy_ms(int ms);
 extern "C" double uo_cuda_useful_work(int ms, float* host_out, size_t n);
-extern "C" double uo_cuda_measure_h2d(size_t bytes, void* out_ptr);
-extern "C" double uo_cuda_measure_d2h(size_t bytes, void* out_ptr);
+extern "C" double uo_cuda_measure_h2d(size_t bytes, void* device, const void* host);
+extern "C" double uo_cuda_measure_d2h(size_t bytes, void* host, const void* device);
 extern "C" bool uo_cuda_parity(const float* buf, size_t n);
+extern "C" const char* uo_cuda_last_error();
 
 using namespace uo;
 
-static SteadyClock g_clock;
+namespace {
+SteadyClock g_clock;
+UtilizationObservatory g_obs;
+std::uint64_t g_next = 1;
+bool g_accepted = true;
+int g_pass = 0, g_fail = 0;
 
-static Observation make_obs(ObservationId id, ObservationType type, Tick b, Tick e,
-                            StateCategory cat) {
+void report(const char* path, bool ok) {
+    std::printf("Path %-2s: %s\n", path, ok ? "PASS" : "FAIL");
+    if (!ok) std::printf("  last CUDA error: %s\n", uo_cuda_last_error());
+    ++(ok ? g_pass : g_fail);
+}
+
+Observation make_obs(ObservationType type, Tick at, StateCategory cat) {
     Observation o;
-    o.id = id;
+    o.id = ObservationId(g_next++);
     o.coordinator_epoch = CoordinatorEpoch(1);
     o.type = type;
-    o.begin = b; o.end = e;
+    o.begin = at; o.end = at;
     o.source = SourceId(1); o.source_generation = SourceGeneration(1);
     o.worker = WorkerId(1); o.worker_boot = WorkerBootId(1);
     o.device = DeviceId(1); o.device_generation = DeviceGeneration(1);
     o.state = cat;
-    o.provenance = (cat == StateCategory::FragmentationStranded) ? Provenance::Derived : Provenance::Measured;
-    o.evidence_label = (cat == StateCategory::FragmentationStranded) ? EvidenceLabel::Derived : EvidenceLabel::Real;
+    const bool derived = cat == StateCategory::FragmentationStranded;
+    o.provenance = derived ? Provenance::Derived : Provenance::Measured;
+    o.evidence_label = derived ? EvidenceLabel::Derived : EvidenceLabel::Real;
     return o;
 }
-
-static void sample_nvml(UtilizationObservatory& obs, ObservationId& next, Tick t) {
-    NvmlDeviceInfo info;
-    if (nvml_sample_device(0, info) && info.supported) {
-        Observation s = make_obs(next++, ObservationType::DeviceSample, t, t, StateCategory::Unknown);
-        s.percent = static_cast<double>(info.compute_util_percent);
-        s.bytes = info.memory_free_bytes;
-        s.capacity_bytes = info.memory_total_bytes;
-        obs.ingest(s);
-    }
+void record(const Observation& o) { g_accepted = g_obs.ingest(o).ok() && g_accepted; }
+Tick interval(ObservationType begin, ObservationType end, Tick b, Tick e, StateCategory cat, std::uint64_t bytes = 0) {
+    Observation o = make_obs(begin, b, cat);
+    o.bytes = bytes;
+    record(o);
+    record(make_obs(end, e, cat));
+    return e - b;
 }
+Tick execution(Tick b, Tick e, StateCategory cat) { return interval(ObservationType::ExecutionBegin, ObservationType::ExecutionEnd, b, e, cat); }
+
+NvmlDeviceInfo sample_nvml(Tick t) {
+    NvmlDeviceInfo info;
+    if (!nvml_sample_device(0, info)) return info;
+    if (info.supported) {
+        Observation s = make_obs(ObservationType::DeviceSample, t, StateCategory::Unknown);
+        s.semantics = SampleSemantics::AveragedPriorInterval;
+        s.percent = static_cast<double>(info.compute_util_percent);
+        record(s);
+    }
+    if (info.memory_supported) {
+        Observation m = make_obs(ObservationType::MemorySample, t, StateCategory::Unknown);
+        m.bytes = info.memory_free_bytes;
+        m.capacity_bytes = info.memory_total_bytes;
+        record(m);
+    }
+    return info;
+}
+} // namespace
 
 int main() {
     std::printf("=== Utilization Observatory CUDA/NVML proof ===\n");
-    if (!nvml_init()) { std::printf("FAIL: NVML init failed\n"); return 1; }
     int nvml_dev = 0;
-    nvml_device_count(nvml_dev);
-    int cuda_dev = uo_cuda_device_count();
+    const bool nvml = nvml_init() && nvml_device_count(nvml_dev);
+    const int cuda_dev = uo_cuda_device_count();
     std::printf("NVML devices: %d, CUDA devices: %d\n", nvml_dev, cuda_dev);
-    if (nvml_dev < 1 || cuda_dev < 1) {
+    if (!nvml || nvml_dev < 1 || cuda_dev < 1) {
         std::printf("SKIP: no accelerator present; proof cannot run on this host.\n");
         nvml_shutdown();
         return 2;
     }
     std::printf("Device 0: %s\n", uo_cuda_device_name(0));
 
-    UtilizationObservatory obs;
     SourceInfo si;
     si.id = SourceId(1); si.generation = SourceGeneration(1);
     si.worker = WorkerId(1); si.boot = WorkerBootId(1);
@@ -77,164 +106,139 @@ int main() {
     si.capabilities.compute_utilization = true;
     si.capabilities.memory_bytes = true;
     si.capabilities.memory_utilization = true;
-    obs.register_source(si);
+    g_accepted = g_obs.register_source(si).ok();
 
-    int pass = 0, fail = 0;
-    auto report = [&](const char* path, bool ok) { std::printf("Path %-2s: %s\n", path, ok ? "PASS" : "FAIL"); (ok ? pass : fail)++; };
-
-    NvmlDeviceInfo base;
-    nvml_sample_device(0, base);
-    std::printf("Baseline memory: total=%.1f MiB free=%.1f MiB\n",
-                (double)base.memory_total_bytes / 1048576.0, (double)base.memory_free_bytes / 1048576.0);
-
-    ObservationId oid(1);
+    // What was measured; the observatory has to come to the same totals.
+    Tick useful = 0, non_useful = 0, retried = 0, transferred = 0, resident = 0;
+    const Tick start = g_clock.now_tick();
+    const size_t n = 8ull * 1024 * 1024;
+    std::vector<float> host(n);
 
     // Path A: useful busy work (allocate, H2D, kernel, sync, D2H, CPU parity).
     {
-        const size_t n = 8ull * 1024 * 1024;
-        std::vector<float> host(n);
-        Tick b = g_clock.now_tick();
-        double ms = uo_cuda_useful_work(300, host.data(), n);
-        Tick e = g_clock.now_tick();
-        bool parity = ms > 0.0 && uo_cuda_parity(host.data(), n);
-        bool ok = parity;
-        if (ok) {
-            obs.ingest(make_obs(oid++, ObservationType::ExecutionBegin, b, b, StateCategory::UsefulExecution));
-            obs.ingest(make_obs(oid++, ObservationType::ExecutionEnd, e, e, StateCategory::UsefulExecution));
-            sample_nvml(obs, oid, e);
-        }
+        const Tick b = g_clock.now_tick();
+        const double ms = uo_cuda_useful_work(200, host.data(), n);
+        const Tick e = g_clock.now_tick();
+        const bool parity = ms > 0.0 && uo_cuda_parity(host.data(), n);
+        if (parity) useful += execution(b, e, StateCategory::UsefulExecution);
+        sample_nvml(e);
         std::printf("  A useful work %.1f ms device-active, CPU parity %s\n", ms, parity ? "OK" : "MISMATCH");
-        report("A useful busy", ok);
+        report("A useful busy", parity);
     }
 
     // Path B: busy but non-useful (attempt rejected/cancelled before publication).
     {
-        Tick b = g_clock.now_tick();
-        double ms = uo_cuda_run_busy_ms(200);
-        Tick e = g_clock.now_tick();
-        bool ok = ms > 0.0;
-        if (ok) {
-            obs.ingest(make_obs(oid++, ObservationType::ExecutionBegin, b, b, StateCategory::NonUsefulExecution));
-            obs.ingest(make_obs(oid++, ObservationType::ExecutionEnd, e, e, StateCategory::NonUsefulExecution));
-            sample_nvml(obs, oid, e);
-        }
+        const Tick b = g_clock.now_tick();
+        const double ms = uo_cuda_run_busy_ms(150);
+        const Tick e = g_clock.now_tick();
+        if (ms > 0.0) non_useful += execution(b, e, StateCategory::NonUsefulExecution);
+        sample_nvml(e);
         std::printf("  B physical busy %.1f ms, classified NON-USEFUL\n", ms);
-        report("B non-useful", ok);
+        report("B non-useful", ms > 0.0);
     }
 
-    // Path C: transfer-heavy (H2D + D2H), events timed.
+    // Path C: transfer-heavy (H2D + D2H), events timed; what comes back is what was sent.
     {
         const size_t bytes = 256ull * 1024 * 1024;
-        std::vector<float> host(bytes / sizeof(float));
-        Tick b = g_clock.now_tick();
-        double h2d = uo_cuda_measure_h2d(bytes, host.data());
-        double d2h = uo_cuda_measure_d2h(bytes, host.data());
-        Tick e = g_clock.now_tick();
-        bool ok = h2d > 0.0 && d2h > 0.0;
-        if (ok) {
-            obs.ingest(make_obs(oid++, ObservationType::TransferBegin, b, b, StateCategory::TransferActive));
-            obs.ingest(make_obs(oid++, ObservationType::TransferEnd, e, e, StateCategory::TransferActive));
-            sample_nvml(obs, oid, e);
-        }
+        std::vector<float> out(bytes / sizeof(float)), back(bytes / sizeof(float), -1.0f);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<float>(i % 65521);
+        void* d = nullptr;
+        bool ok = uo_cuda_alloc(&d, bytes);
+        const Tick b = g_clock.now_tick();
+        const double h2d = ok ? uo_cuda_measure_h2d(bytes, d, out.data()) : -1.0;
+        const double d2h = ok ? uo_cuda_measure_d2h(bytes, back.data(), d) : -1.0;
+        const Tick e = g_clock.now_tick();
+        ok = ok && h2d > 0.0 && d2h > 0.0 && out == back;
+        if (ok) transferred += interval(ObservationType::TransferBegin, ObservationType::TransferEnd, b, e, StateCategory::TransferActive, 2 * bytes);
+        ok = (!d || uo_cuda_free(d)) && ok;
         std::printf("  C H2D %.1f ms, D2H %.1f ms (transfer-active).\n", h2d, d2h);
         report("C transfer", ok);
     }
 
     // Path D: idle residency (hold VRAM without kernels).
     {
+        const size_t bytes = 1ull << 30;
         void* buf = nullptr;
-        Tick b = g_clock.now_tick();
-        bool alloc_ok = uo_cuda_alloc(&buf, 8ull << 30);
-        uo_cuda_sync();
-        // Let the device settle so idle residency can be observed as low compute
-        // util with high memory occupancy (no kernels are running here).
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        NvmlDeviceInfo info;
-        nvml_sample_device(0, info);
-        Tick mid = g_clock.now_tick();
-        bool ok = alloc_ok;
-        if (ok) {
-            Observation mem = make_obs(oid++, ObservationType::MemorySample, b, b, StateCategory::Unknown);
-            mem.bytes = info.memory_free_bytes;
-            mem.capacity_bytes = info.memory_total_bytes;
-            obs.ingest(mem);
-            obs.ingest(make_obs(oid++, ObservationType::ResidencyBegin, b, b, StateCategory::ResidencyIdle));
-            obs.ingest(make_obs(oid++, ObservationType::ResidencyEnd, mid, mid, StateCategory::ResidencyIdle));
-            if (info.supported) {
-                Observation s = make_obs(oid++, ObservationType::DeviceSample, mid, mid, StateCategory::Unknown);
-                s.percent = static_cast<double>(info.compute_util_percent);
-                obs.ingest(s);
-            }
-        }
-        if (buf) uo_cuda_free(buf);
-        std::printf("  D allocated 8 GiB resident, free=%.1f MiB, compute util=%d%% (idle)\n",
-                    (double)info.memory_free_bytes / 1048576.0, info.compute_util_percent);
+        const Tick b = g_clock.now_tick();
+        bool ok = uo_cuda_alloc(&buf, bytes) && uo_cuda_fill(buf, 0x5A, bytes) && uo_cuda_sync();
+        Observation begin = make_obs(ObservationType::ResidencyBegin, b, StateCategory::ResidencyIdle);
+        begin.residency = ResidencyId(1);
+        begin.bytes = bytes;
+        record(begin);
+        const NvmlDeviceInfo info = sample_nvml(g_clock.now_tick());
+        const Tick held = g_clock.now_tick();
+        const bool seen = g_obs.capacity(DeviceId(1), held).resident_bytes == bytes;
+        ok = ok && seen && uo_cuda_holds(buf, 0x5A, bytes);
+        const Tick e = g_clock.now_tick();
+        Observation end = make_obs(ObservationType::ResidencyEnd, e, StateCategory::ResidencyIdle);
+        end.residency = ResidencyId(1);
+        record(end);
+        resident += e - b;
+        ok = (!buf || uo_cuda_free(buf)) && ok;
+        std::printf("  D 1 GiB resident and intact, device free=%.1f MiB, compute util=%d%%\n",
+                    static_cast<double>(info.memory_free_bytes) / 1048576.0, info.compute_util_percent);
         report("D idle residency", ok);
     }
 
     // Path E: retry storm -> attempt 1 fails (retry), attempt 2 succeeds (useful).
     {
-        Tick b1 = g_clock.now_tick();
-        double ms1 = uo_cuda_run_busy_ms(150);
-        Tick e1 = g_clock.now_tick();
-        obs.ingest(make_obs(oid++, ObservationType::ExecutionBegin, b1, b1, StateCategory::RetryExecution));
-        obs.ingest(make_obs(oid++, ObservationType::ExecutionEnd, e1, e1, StateCategory::RetryExecution));
-        Tick b2 = g_clock.now_tick();
-        double ms2 = uo_cuda_run_busy_ms(150);
-        Tick e2 = g_clock.now_tick();
-        obs.ingest(make_obs(oid++, ObservationType::ExecutionBegin, b2, b2, StateCategory::UsefulExecution));
-        obs.ingest(make_obs(oid++, ObservationType::ExecutionEnd, e2, e2, StateCategory::UsefulExecution));
-        bool ok = ms1 > 0.0 && ms2 > 0.0;
+        const Tick b1 = g_clock.now_tick();
+        const double ms1 = uo_cuda_run_busy_ms(100);
+        const Tick e1 = g_clock.now_tick();
+        if (ms1 > 0.0) retried += execution(b1, e1, StateCategory::RetryExecution);
+        const Tick b2 = g_clock.now_tick();
+        const double ms2 = uo_cuda_useful_work(100, host.data(), n);
+        const Tick e2 = g_clock.now_tick();
+        const bool ok = ms1 > 0.0 && ms2 > 0.0 && uo_cuda_parity(host.data(), n);
+        if (ok) useful += execution(b2, e2, StateCategory::UsefulExecution);
         std::printf("  E retry %.1f ms (fail) then useful %.1f ms (success)\n", ms1, ms2);
         report("E retry gap", ok);
     }
 
-    // Path F: fragmentation derived from real allocation geometry.
+    // Path F: fragmentation derived from real allocation geometry. Eight blocks fill an
+    // arena of real device memory; every second one is given back. Half of the arena is
+    // free, and still nothing larger than one block fits.
     {
-        Tick b = g_clock.now_tick();
-        void* bufs[6] = {nullptr};
-        const size_t sizes[6] = {2ull<<30, 3ull<<30, 1ull<<30, 4ull<<30, 2ull<<30, 512ull<<20};
-        size_t nbuf = 0;
-        for (int i = 0; i < 6; ++i) {
-            if (!uo_cuda_alloc(&bufs[i], sizes[i])) break;
-            nbuf = i + 1;
+        const size_t block = 32ull << 20, blocks = 8;
+        char* arena = nullptr;
+        bool ok = uo_cuda_alloc(reinterpret_cast<void**>(&arena), blocks * block);
+        std::vector<bool> used(blocks, true);
+        for (size_t i = 0; ok && i < blocks; ++i) ok = uo_cuda_fill(arena + i * block, static_cast<int>(i + 1), block);
+        for (size_t i = 0; i < blocks; i += 2) used[i] = false;
+        size_t free_bytes = 0, largest = 0, run = 0;
+        for (size_t i = 0; i < blocks; ++i) {
+            if (used[i]) { run = 0; ok = ok && uo_cuda_holds(arena + i * block, static_cast<int>(i + 1), block); continue; }
+            free_bytes += block;
+            run += block;
+            largest = std::max(largest, run);
         }
-        NvmlDeviceInfo info;
-        nvml_sample_device(0, info);
-        std::uint64_t free_now = info.memory_free_bytes;
-        std::uint64_t largest_fit = 0;
-        for (size_t i = 0; i < nbuf; ++i) if (sizes[i] > largest_fit) largest_fit = sizes[i];
-        std::uint64_t stranded = (free_now >= (12ull << 30)) ? (free_now - (12ull << 30)) : free_now;
-        Observation frag = make_obs(oid++, ObservationType::FragmentationObserved, b, b, StateCategory::FragmentationStranded);
+        const std::uint64_t stranded = free_bytes - largest;
+        Observation frag = make_obs(ObservationType::FragmentationObserved, g_clock.now_tick(), StateCategory::FragmentationStranded);
         frag.bytes = stranded;
-        frag.capacity_bytes = largest_fit;
-        obs.ingest(frag);
-        for (size_t i = 0; i < nbuf; ++i) if (bufs[i]) uo_cuda_free(bufs[i]);
-        std::printf("  F held %llu buffers; free=%llu MiB, largest_fit=%llu MiB, stranded(derived)=%llu MiB\n",
-                    (unsigned long long)nbuf, (unsigned long long)(free_now >> 20), (unsigned long long)(largest_fit >> 20),
-                    (unsigned long long)(stranded >> 20));
-        report("F fragmentation", true);
+        frag.capacity_bytes = largest;
+        record(frag);
+        const CapacityState c = g_obs.capacity(DeviceId(1), g_clock.now_tick());
+        ok = ok && largest == block && c.stranded_bytes == (blocks / 2 - 1) * block && c.fit_qualified_bytes == block;
+        ok = (!arena || uo_cuda_free(arena)) && ok;
+        std::printf("  F arena %llu MiB: free=%llu MiB, largest_fit=%llu MiB, stranded(derived)=%llu MiB\n", static_cast<unsigned long long>((blocks * block) >> 20),
+                    static_cast<unsigned long long>(free_bytes >> 20), static_cast<unsigned long long>(largest >> 20), static_cast<unsigned long long>(stranded >> 20));
+        report("F fragmentation", ok);
     }
 
-    // Memory returns to baseline.
-    {
-        NvmlDeviceInfo info;
-        nvml_sample_device(0, info);
-        std::uint64_t delta = (info.memory_free_bytes > base.memory_free_bytes)
-            ? info.memory_free_bytes - base.memory_free_bytes
-            : base.memory_free_bytes - info.memory_free_bytes;
-        bool ok = delta < (1024ull << 20);  // within 1 GiB (driver/context overhead, not a leak)
-        std::printf("  Memory free delta from baseline = %.1f MiB %s\n",
-                    (double)delta / 1048576.0, ok ? "(within 1 GiB driver-overhead tolerance)" : "(outside tolerance)");
-        report("mem baseline", ok);
-    }
+    // What the proof allocated is given back; other programs share the device.
+    report("memory returned", uo_cuda_held_bytes() == 0);
 
-    // Summary.
-    auto v = obs.device_window(DeviceId(1), Interval{0, g_clock.now_tick()});
-    std::printf("Reconstructed busy=%llu ns, useful=%llu ns, transfer=%llu ns, overlay=%llu ns\n",
-                (unsigned long long)v.compute_busy_time, (unsigned long long)v.useful_compute_time,
-                (unsigned long long)v.transfer_active_time, (unsigned long long)v.compute_transfer_overlap_time);
-    std::printf("=== Result: %d pass, %d fail ===\n", pass, fail);
+    const Interval all{start, g_clock.now_tick()};
+    const auto v = g_obs.device_window(DeviceId(1), all);
+    const auto g = g_obs.gap(DeviceId(1), all);
+    std::printf("Reconstructed busy=%llu ns, useful=%llu ns, transfer=%llu ns, residency=%llu ns, gap=%.1f points\n",
+                static_cast<unsigned long long>(v.compute_busy_time), static_cast<unsigned long long>(v.useful_compute_time),
+                static_cast<unsigned long long>(v.transfer_active_time), static_cast<unsigned long long>(v.residency_idle_time), g.gap_points);
+    report("reconstruction", g_accepted && v.useful_compute_time == useful && v.non_useful_compute_time == non_useful && v.retry_time == retried &&
+                             v.compute_busy_time == useful + non_useful + retried && v.transfer_active_time == transferred &&
+                             v.residency_idle_time == resident && g.gap_points > 0.0);
+    std::printf("=== Result: %d pass, %d fail ===\n", g_pass, g_fail);
+    std::fflush(stdout);
     nvml_shutdown();
-    return fail == 0 ? 0 : 1;
+    return g_fail == 0 ? 0 : 1;
 }

@@ -5,6 +5,8 @@
 #include "uo/view.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,10 +69,11 @@ TEST(concurrency_ingest_readers_save_exact_totals) {
         });
     }
 
-    std::string save_path = std::string("build/concurrency.uobs");
+    const std::string save_path = (std::filesystem::temp_directory_path() / ("uo_concurrency_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".uobs")).string();
+    std::atomic<int> saved{0};
     std::thread saver([&]() {
         for (int i = 0; i < 3; ++i) {
-            obs.save(save_path);
+            if (obs.save(save_path).ok()) ++saved;
         }
     });
 
@@ -79,6 +82,10 @@ TEST(concurrency_ingest_readers_save_exact_totals) {
     stop.store(true, std::memory_order_relaxed);
     for (auto& th : readers) th.join();
     saver.join();
+    UtilizationObservatory reloaded;
+    CHECK_EQ(saved.load(), 3);
+    CHECK(reloaded.load(save_path).ok());
+    std::filesystem::remove(save_path);
 
     const std::size_t total = static_cast<std::size_t>(nthreads) * per_thread * 2;
     CHECK_EQ(ok.load(), total);

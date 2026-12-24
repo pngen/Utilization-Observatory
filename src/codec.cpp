@@ -4,9 +4,6 @@
 namespace uo {
 namespace {
 void put_u8(std::vector<std::uint8_t>& buf, std::uint8_t v) { buf.push_back(v); }
-void put_u32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
-    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
-}
 void put_u64(std::vector<std::uint8_t>& buf, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) buf.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
 }
@@ -19,11 +16,6 @@ void put_double(std::vector<std::uint8_t>& buf, double d) {
 struct Reader {
     const std::uint8_t* p; size_t n; size_t off{0}; bool ok{true};
     std::uint8_t u8() { if (off + 1 > n) { ok = false; return 0; } return p[off++]; }
-    std::uint32_t u32() {
-        if (off + 4 > n) { ok = false; return 0; }
-        std::uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= static_cast<std::uint32_t>(p[off + i]) << (8 * i);
-        off += 4; return v;
-    }
     std::uint64_t u64() {
         if (off + 8 > n) { ok = false; return 0; }
         std::uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= static_cast<std::uint64_t>(p[off + i]) << (8 * i);
@@ -78,7 +70,7 @@ bool decode_observation(const std::uint8_t* data, std::size_t n, std::size_t& of
     o.direction = static_cast<TransferDirection>(r.u8()); o.device_state = static_cast<DeviceState>(r.u8());
     o.workload_state = static_cast<WorkloadState>(r.u8());
     o.ratio = r.dbl(); o.percent = r.dbl(); o.bytes = r.u64(); o.capacity_bytes = r.u64(); o.count = r.u64(); o.wall_time = r.i64();
-    if (!r.ok || r.off != n) return false;
+    if (!r.ok || r.off != n || !defined_values(o)) return false;
     off_out = r.off;
     return true;
 }

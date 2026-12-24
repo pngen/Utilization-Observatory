@@ -63,4 +63,15 @@ struct Observation {
     Interval interval() const noexcept { return Interval{begin, end}; }
 };
 
+// Whether every enumeration of the observation holds a defined value.
+inline bool defined_values(const Observation& o) noexcept {
+    const auto upto = [](auto value, auto last) { return static_cast<unsigned>(value) <= static_cast<unsigned>(last); };
+    return upto(o.type, ObservationType::MemorySample) && upto(o.provenance, Provenance::Unknown) &&
+           upto(o.evidence_label, EvidenceLabel::Unsupported) && upto(o.semantics, SampleSemantics::BackendOpaque) &&
+           upto(o.state, StateCategory::Unknown) && upto(o.busy_reason, BusyReason::UnknownBusy) &&
+           upto(o.idle_reason, IdleReason::UnknownIdle) && upto(o.classification, Classification::Unknown) &&
+           upto(o.correlation, CorrelationKind::UnknownCause) && upto(o.direction, TransferDirection::Unknown) &&
+           upto(o.device_state, DeviceState::Unknown) && upto(o.workload_state, WorkloadState::Unknown);
+}
+
 } // namespace uo

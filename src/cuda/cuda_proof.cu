@@ -1,30 +1,37 @@
 // Utilization Observatory : real RTX 5090 / CUDA hardware proof primitives.
-// Real allocation, real H2D/D2H, real kernels, real events/synchronization.
+// Real allocation, real H2D/D2H, real kernels, real events/synchronization. Every CUDA
+// call is checked; a time is negative when one of them failed.
 // Copyright 2026 Summon Software Labs. Apache-2.0.
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
 
-__global__ void uo_scale_kernel(float* out, const float* in, long n) {
-    long i = static_cast<long>(blockIdx.x) * blockDim.x + threadIdx.x;
+__global__ void uo_scale_kernel(float* out, const float* in, long long n) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = in[i] * 2.0f;
 }
 
 static const char* last_err = nullptr;
+static std::map<void*, size_t> held;   // device memory of the proof
+
+static bool good(cudaError_t e) {
+    if (e == cudaSuccess) return true;
+    last_err = cudaGetErrorString(e);
+    return false;
+}
 
 extern "C" int uo_cuda_device_count() {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
-    return n;
+    return good(cudaGetDeviceCount(&n)) ? n : 0;
 }
 
 extern "C" const char* uo_cuda_device_name(int index) {
-    static char name[256];
+    static char name[320];
     cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, index) != cudaSuccess) {
-        std::snprintf(name, sizeof(name), "unknown");
-        return name;
-    }
+    if (!good(cudaGetDeviceProperties(&prop, index))) return "unknown";
     std::snprintf(name, sizeof(name), "%s (sm_%d, %d SM, %.1f MiB)",
                   prop.name, prop.major * 10 + prop.minor, prop.multiProcessorCount,
                   static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0));
@@ -32,103 +39,71 @@ extern "C" const char* uo_cuda_device_name(int index) {
 }
 
 extern "C" bool uo_cuda_alloc(void** ptr, size_t bytes) {
-    cudaError_t e = cudaMalloc(ptr, bytes);
-    if (e != cudaSuccess) { last_err = cudaGetErrorString(e); return false; }
+    *ptr = nullptr;
+    if (!good(cudaMalloc(ptr, bytes))) return false;
+    held[*ptr] = bytes;
     return true;
 }
-
-extern "C" void uo_cuda_free(void* ptr) { (void)cudaFree(ptr); }
-
-extern "C" bool uo_cuda_h2d(void* dst, const void* src, size_t bytes) {
-    cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) { last_err = cudaGetErrorString(e); return false; }
-    return true;
+extern "C" bool uo_cuda_free(void* ptr) { return good(cudaFree(ptr)) && held.erase(ptr) == 1; }
+extern "C" size_t uo_cuda_held_bytes() {
+    size_t total = 0;
+    for (const auto& h : held) total += h.second;
+    return total;
 }
-
-extern "C" bool uo_cuda_d2h(void* dst, const void* src, size_t bytes) {
-    cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
-    if (e != cudaSuccess) { last_err = cudaGetErrorString(e); return false; }
-    return true;
-}
-
-extern "C" bool uo_cuda_sync() {
-    cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess) { last_err = cudaGetErrorString(e); return false; }
-    return true;
-}
-
+extern "C" bool uo_cuda_sync() { return good(cudaDeviceSynchronize()); }
 extern "C" const char* uo_cuda_last_error() { return last_err ? last_err : "none"; }
 
-extern "C" double uo_cuda_run_busy_ms(int ms) {
-    const long n = 4L * 1024 * 1024;
-    float* d_out = nullptr;
-    float* d_in = nullptr;
-    if (cudaMalloc(&d_out, n * sizeof(float)) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d_in, n * sizeof(float)) != cudaSuccess) { cudaFree(d_out); return -1.0; }
-    cudaMemset(d_in, 0, n * sizeof(float));
-
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0);
-
-    auto start = std::chrono::steady_clock::now();
-    double elapsed_ms = 0.0;
-    while (elapsed_ms < static_cast<double>(ms)) {
-        uo_scale_kernel<<<(n + 255) / 256, 256>>>(d_out, d_in, n);
-        elapsed_ms = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count() / 1000.0;
+extern "C" bool uo_cuda_fill(void* ptr, int value, size_t bytes) { return good(cudaMemset(ptr, value, bytes)); }
+extern "C" bool uo_cuda_holds(const void* ptr, int value, size_t bytes) {
+    const size_t part = 16u << 20;
+    std::vector<unsigned char> back(part);
+    for (size_t at = 0; at < bytes; at += part) {
+        const size_t len = bytes - at < part ? bytes - at : part;
+        if (!good(cudaMemcpy(back.data(), static_cast<const char*>(ptr) + at, len, cudaMemcpyDeviceToHost))) return false;
+        for (size_t i = 0; i < len; ++i) if (back[i] != static_cast<unsigned char>(value)) return false;
     }
-    cudaEventRecord(e1);
-    cudaEventSynchronize(e1);
-
-    float elapsed = 0.0f;
-    cudaEventElapsedTime(&elapsed, e0, e1);
-    cudaFree(d_out);
-    cudaFree(d_in);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    return static_cast<double>(elapsed);
+    return true;
 }
 
-extern "C" double uo_cuda_measure_h2d(size_t bytes, void* out_ptr) {
-    void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) return -1.0;
-    float* h = static_cast<float*>(out_ptr);
-    for (size_t i = 0; i < bytes / sizeof(float); ++i) h[i] = static_cast<float>(i % 1024);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0);
-    cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice);
-    cudaEventRecord(e1);
-    cudaEventSynchronize(e1);
-    float elapsed = 0.0f;
-    cudaEventElapsedTime(&elapsed, e0, e1);
-    cudaFree(d);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    return static_cast<double>(elapsed);
+// The device time of `work`, in milliseconds.
+template <typename Work>
+static double timed(Work work) {
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    float elapsed = -1.0f;
+    const bool ok = good(cudaEventCreate(&e0)) && good(cudaEventCreate(&e1)) && good(cudaEventRecord(e0)) && work() &&
+                    good(cudaEventRecord(e1)) && good(cudaEventSynchronize(e1)) && good(cudaEventElapsedTime(&elapsed, e0, e1));
+    if (e0) cudaEventDestroy(e0);
+    if (e1) cudaEventDestroy(e1);
+    return ok ? static_cast<double>(elapsed) : -1.0;
 }
 
-extern "C" double uo_cuda_measure_d2h(size_t bytes, void* out_ptr) {
-    void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) return -1.0;
-    float* h = static_cast<float*>(out_ptr);
-    cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0);
-    cudaMemcpy(h, d, bytes, cudaMemcpyDeviceToHost);
-    cudaEventRecord(e1);
-    cudaEventSynchronize(e1);
-    float elapsed = 0.0f;
-    cudaEventElapsedTime(&elapsed, e0, e1);
-    cudaFree(d);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    return static_cast<double>(elapsed);
+// Runs kernels for `ms` milliseconds; each batch completes before the time is read, so
+// that no work is left in the queue afterwards.
+static bool run_kernels(int ms, float* d_out, const float* d_in, long long n) {
+    const auto start = std::chrono::steady_clock::now();
+    do {
+        for (int i = 0; i < 16; ++i) uo_scale_kernel<<<static_cast<unsigned>((n + 255) / 256), 256>>>(d_out, d_in, n);
+        if (!good(cudaGetLastError()) || !uo_cuda_sync()) return false;
+    } while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(ms));
+    return true;
+}
+
+extern "C" double uo_cuda_run_busy_ms(int ms) {
+    const long long n = 4ll * 1024 * 1024;
+    void *d_out = nullptr, *d_in = nullptr;
+    double time = -1.0;
+    if (uo_cuda_alloc(&d_out, n * sizeof(float)) && uo_cuda_alloc(&d_in, n * sizeof(float)) && uo_cuda_fill(d_in, 0, n * sizeof(float)))
+        time = timed([&] { return run_kernels(ms, static_cast<float*>(d_out), static_cast<const float*>(d_in), n); });
+    if (d_in && !uo_cuda_free(d_in)) time = -1.0;
+    if (d_out && !uo_cuda_free(d_out)) time = -1.0;
+    return time;
+}
+
+extern "C" double uo_cuda_measure_h2d(size_t bytes, void* device, const void* host) {
+    return timed([&] { return good(cudaMemcpy(device, host, bytes, cudaMemcpyHostToDevice)); });
+}
+extern "C" double uo_cuda_measure_d2h(size_t bytes, void* host, const void* device) {
+    return timed([&] { return good(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost)); });
 }
 
 extern "C" bool uo_cuda_parity(const float* buf, size_t n) {
@@ -142,38 +117,19 @@ extern "C" bool uo_cuda_parity(const float* buf, size_t n) {
 // Real useful-work path: allocate, H2D, run kernels, D2H, return elapsed (ms).
 // The caller verifies CPU parity of the D2H buffer.
 extern "C" double uo_cuda_useful_work(int ms, float* host_out, size_t n) {
-    float* d_out = nullptr;
-    float* d_in = nullptr;
-    if (cudaMalloc(&d_out, n * sizeof(float)) != cudaSuccess) return -1.0;
-    if (cudaMalloc(&d_in, n * sizeof(float)) != cudaSuccess) { cudaFree(d_out); return -1.0; }
+    void *d_out = nullptr, *d_in = nullptr;
+    const size_t bytes = n * sizeof(float);
     for (size_t i = 0; i < n; ++i) host_out[i] = static_cast<float>(i % 1024);
-    if (cudaMemcpy(d_in, host_out, n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(d_out); cudaFree(d_in); return -1.0;
+    double time = -1.0;
+    if (uo_cuda_alloc(&d_out, bytes) && uo_cuda_alloc(&d_in, bytes)) {
+        time = timed([&] {
+            if (!good(cudaMemcpy(d_in, host_out, bytes, cudaMemcpyHostToDevice))) return false;
+            std::memset(host_out, 0, bytes);
+            return run_kernels(ms, static_cast<float*>(d_out), static_cast<const float*>(d_in), static_cast<long long>(n)) &&
+                   good(cudaMemcpy(host_out, d_out, bytes, cudaMemcpyDeviceToHost));
+        });
     }
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0);
-    auto start = std::chrono::steady_clock::now();
-    double elapsed_ms = 0.0;
-    while (elapsed_ms < static_cast<double>(ms)) {
-        uo_scale_kernel<<<(n + 255) / 256, 256>>>(d_out, d_in, n);
-        elapsed_ms = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - start).count() / 1000.0;
-    }
-    if (cudaMemcpy(host_out, d_out, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        cudaFree(d_out); cudaFree(d_in);
-        cudaEventDestroy(e0); cudaEventDestroy(e1);
-        return -1.0;
-    }
-    cudaEventRecord(e1);
-    cudaEventSynchronize(e1);
-    float elapsed = 0.0f;
-    cudaEventElapsedTime(&elapsed, e0, e1);
-    cudaFree(d_out);
-    cudaFree(d_in);
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    return static_cast<double>(elapsed);
+    if (d_in && !uo_cuda_free(d_in)) time = -1.0;
+    if (d_out && !uo_cuda_free(d_out)) time = -1.0;
+    return time;
 }
-

@@ -6,8 +6,10 @@
 #include "uo/time.hpp"
 #include "uo/view.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <string>
 
@@ -44,7 +46,7 @@ TEST(regression_duplicate_observation_does_not_advance_generation) {
 }
 
 TEST(regression_restart_epoch_moves_past_persisted_epoch) {
-    const std::string p = "uo_regression_epoch.uobs";
+    const std::string p = (std::filesystem::temp_directory_path() / ("uo_regression_epoch_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".uobs")).string();
     {
         UtilizationObservatory inc1;           // epoch 1
         inc1.advance_epoch();                  // an earlier restart: epoch 2

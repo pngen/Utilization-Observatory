@@ -1,147 +1,98 @@
 // Utilization Observatory : distributed worker (real OS process, TCP).
+//   uo_worker <port> <worker_id> <boot_id> <active|idle|retry|reserved|stranded|once> <stay_alive>
 // Sends Hello, learns the coordinator epoch, then publishes observations for a
 // scenario and (optionally) stays connected so the coordinator can observe its
-// death as a real source loss. Copyright 2026 Summon Software Labs. Apache-2.0.
+// death as a real source loss. Prints "READY epoch=n", then "DONE n" once n observations
+// are accepted. Exit codes: 0 all accepted, 1 anything else, 3 the boot was refused.
+// Copyright 2026 Summon Software Labs. Apache-2.0.
 #include "protocol.hpp"
-#include "uo/codec.hpp"
 #include "uo/model.hpp"
 #include "uo/observation.hpp"
 #include "uo/time.hpp"
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <chrono>
 #include <cstdio>
-#include <cstring>
+#include <stdexcept>
 #include <string>
-#include <thread>
-#include <vector>
 
 using namespace uo;
 using namespace uo::dist;
 
-static Tick g_t = 0;
-static Tick tick(Tick delta) { Tick p = g_t; g_t += delta; return p; }
+namespace {
 
-static bool connect_to(int port, SOCKET& out) {
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return false;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(static_cast<u_short>(port));
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        ::closesocket(s);
-        return false;
+class Worker {
+public:
+    Worker(std::uint16_t port, std::uint32_t id, std::uint64_t boot) : client_(port), id_(id), boot_(boot), t_(SteadyClock().now_tick()) {
+        refused = client_.hello(id, boot);
     }
-    out = s;
-    return true;
-}
+    std::uint64_t epoch() const { return client_.epoch; }
+    std::uint64_t sent() const { return count_; }
+    void wait_for_end() { client_.wait_for_end(); }
+
+    void send(ObservationType type, Tick at, StateCategory cat, std::uint64_t bytes = 0, std::uint64_t capacity = 0) {
+        Observation o;
+        // Unique over all incarnations of all workers.
+        o.id = ObservationId((std::uint64_t{id_} << 44) + (boot_ << 24) + ++count_);
+        o.coordinator_epoch = CoordinatorEpoch(client_.epoch);
+        o.type = type;
+        o.begin = at; o.end = at;
+        o.source = SourceId(id_); o.source_generation = SourceGeneration(1);
+        o.worker = WorkerId(id_); o.worker_boot = WorkerBootId(boot_);
+        o.device = DeviceId(1); o.device_generation = DeviceGeneration(1);
+        o.state = cat;
+        o.provenance = Provenance::Synthetic; o.evidence_label = EvidenceLabel::Synthetic;
+        o.bytes = bytes; o.capacity_bytes = capacity;
+        if (type == ObservationType::DeviceSample) o.percent = 5.0;
+        if (const StatusCode c = client_.send(o); c != StatusCode::Ok) throw std::runtime_error(std::string("observation refused: ") + to_string(c));
+    }
+    void interval(ObservationType begin, ObservationType end, Tick length, StateCategory cat) {
+        const Tick b = next();
+        send(begin, b, cat);
+        send(end, b + length, cat);
+    }
+    Tick next() { return t_ += 10000; }
+
+    StatusCode refused{StatusCode::Ok};
+
+private:
+    Client client_;
+    std::uint32_t id_;
+    std::uint64_t boot_;
+    std::uint64_t count_{0};
+    Tick t_;
+};
+
+} // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 6) { std::printf("usage: uo_worker <port> <worker_id> <boot_id> <mode> <stay_alive>\n"); return 1; }
-    int port = std::atoi(argv[1]);
-    long wid = std::atol(argv[2]);
-    long boot = std::atol(argv[3]);
-    std::string mode = argv[4];
-    bool stay = std::atoi(argv[5]) != 0;
-
-    WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
-
-    SOCKET s = INVALID_SOCKET;
-    if (!connect_to(port, s)) { std::printf("worker: connect failed\n"); return 1; }
-    FramedConnection conn(static_cast<std::uintptr_t>(s));
-
-    // Hello.
-    std::vector<std::uint8_t> hello;
-    put_u32(hello, static_cast<std::uint32_t>(wid));
-    put_u64(hello, static_cast<std::uint64_t>(boot));
-    put_u32(hello, 1u);
-    if (!conn.send_frame(MsgKind::Hello, hello)) { std::printf("worker: hello send failed\n"); return 1; }
-
-    // Learn epoch from HelloReply.
-    CoordinatorEpoch epoch(1);
-    {
-        Frame reply; bool closed = false;
-        if (conn.recv_frame(reply, closed) && reply.kind == MsgKind::HelloReply && reply.body.size() >= 12) {
-            std::size_t off = 0;
-            (void)get_u32(reply.body, off);
-            epoch = CoordinatorEpoch(get_u64(reply.body, off));
-        }
+    std::uint16_t port = 0;
+    std::uint32_t id = 0;
+    std::uint64_t boot = 0;
+    const std::string mode = argc == 6 ? argv[4] : "", stay = argc == 6 ? argv[5] : "";
+    const bool known = mode == "active" || mode == "idle" || mode == "retry" || mode == "reserved" || mode == "stranded" || mode == "once";
+    if (!known || (stay != "0" && stay != "1") || !parse_number(argv[1], port) || !parse_number(argv[2], id) || id == 0 || !parse_number(argv[3], boot) || boot == 0) {
+        std::fprintf(stderr, "usage: uo_worker <port> <worker_id> <boot_id> <active|idle|retry|reserved|stranded|once> <0|1>\n");
+        return 1;
     }
-
-    long long idbase = static_cast<long long>(wid) * 1000000;
-    long long counter = 0;
-    auto next_obs_id = [&]() -> ObservationId { return ObservationId(static_cast<std::uint64_t>(idbase + counter++)); };
-    auto send_obs = [&](ObservationType type, Tick b, Tick e, StateCategory cat) {
-        Observation o;
-        o.id = next_obs_id();
-        o.coordinator_epoch = epoch;
-        o.type = type;
-        o.begin = b; o.end = e;
-        o.source = SourceId(static_cast<std::uint64_t>(wid));
-        o.source_generation = SourceGeneration(1);
-        o.worker = WorkerId(static_cast<std::uint64_t>(wid));
-        o.worker_boot = WorkerBootId(static_cast<std::uint64_t>(boot));
-        o.device = DeviceId(1);
-        o.device_generation = DeviceGeneration(1);
-        o.state = cat;
-        std::vector<std::uint8_t> pay;
-        encode_observation(pay, o);
-        conn.send_frame(MsgKind::Observation, pay);
-    };
-
-    if (mode == "active") {
-        for (int i = 0; i < 20; ++i) {
-            Tick b = tick(1000);
-            send_obs(ObservationType::ExecutionBegin, b, b, StateCategory::UsefulExecution);
-            send_obs(ObservationType::ExecutionEnd, b + 500, b + 500, StateCategory::UsefulExecution);
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-    } else if (mode == "idle") {
-        Tick b = tick(1000);
-        Observation o;
-        o.id = next_obs_id(); o.coordinator_epoch = epoch; o.type = ObservationType::DeviceSample;
-        o.begin = b; o.end = b; o.source = SourceId((std::uint64_t)wid); o.source_generation = SourceGeneration(1);
-        o.worker = WorkerId((std::uint64_t)wid); o.worker_boot = WorkerBootId((std::uint64_t)boot);
-        o.device = DeviceId(1); o.device_generation = DeviceGeneration(1);
-        o.percent = 5.0;
-        std::vector<std::uint8_t> pay; encode_observation(pay, o);
-        conn.send_frame(MsgKind::Observation, pay);
-    } else if (mode == "retry") {
-        for (int i = 0; i < 5; ++i) {
-            Tick b = tick(1000);
-            send_obs(ObservationType::ExecutionBegin, b, b, StateCategory::RetryExecution);
-            send_obs(ObservationType::ExecutionEnd, b + 400, b + 400, StateCategory::RetryExecution);
-        }
-        for (int i = 0; i < 5; ++i) {
-            Tick b = tick(1000);
-            send_obs(ObservationType::ExecutionBegin, b, b, StateCategory::UsefulExecution);
-            send_obs(ObservationType::ExecutionEnd, b + 400, b + 400, StateCategory::UsefulExecution);
-        }
-    } else if (mode == "reserved") {
-        Tick b = tick(1000);
-        send_obs(ObservationType::ReservationBegin, b, b, StateCategory::ReservedIdle);
-        send_obs(ObservationType::ReservationEnd, b + 5000, b + 5000, StateCategory::ReservedIdle);
-    } else if (mode == "stranded") {
-        Tick b = tick(1000);
-        Observation o;
-        o.id = next_obs_id(); o.coordinator_epoch = epoch; o.type = ObservationType::FragmentationObserved;
-        o.begin = b; o.end = b; o.source = SourceId((std::uint64_t)wid); o.source_generation = SourceGeneration(1);
-        o.worker = WorkerId((std::uint64_t)wid); o.worker_boot = WorkerBootId((std::uint64_t)boot);
-        o.device = DeviceId(1); o.device_generation = DeviceGeneration(1);
-        o.bytes = 12ull << 30; o.capacity_bytes = 32607ull << 20; o.state = StateCategory::FragmentationStranded;
-        std::vector<std::uint8_t> pay; encode_observation(pay, o);
-        conn.send_frame(MsgKind::Observation, pay);
-    } else if (mode == "once") {
-        // send one useful interval then close
-        Tick b = tick(1000);
-        send_obs(ObservationType::ExecutionBegin, b, b, StateCategory::UsefulExecution);
-        send_obs(ObservationType::ExecutionEnd, b + 1000, b + 1000, StateCategory::UsefulExecution);
-        conn.send_frame(MsgKind::Close, {});
+    try {
+        Network net;
+        Worker w(port, id, boot);
+        if (w.refused != StatusCode::Ok) { std::printf("REFUSED %s\n", to_string(w.refused)); return 3; }
+        std::printf("READY epoch=%llu\n", static_cast<unsigned long long>(w.epoch()));
+        std::fflush(stdout);
+        const auto execute = [&w](int times, Tick length, StateCategory cat) {
+            for (int i = 0; i < times; ++i) w.interval(ObservationType::ExecutionBegin, ObservationType::ExecutionEnd, length, cat);
+        };
+        if (mode == "active") execute(20, 500, StateCategory::UsefulExecution);
+        else if (mode == "once") execute(1, 1000, StateCategory::UsefulExecution);
+        else if (mode == "idle") w.send(ObservationType::DeviceSample, w.next(), StateCategory::Unknown);
+        else if (mode == "retry") { execute(5, 400, StateCategory::RetryExecution); execute(5, 400, StateCategory::UsefulExecution); }
+        else if (mode == "reserved") w.interval(ObservationType::ReservationBegin, ObservationType::ReservationEnd, 5000, StateCategory::ReservedIdle);
+        else w.send(ObservationType::FragmentationObserved, w.next(), StateCategory::FragmentationStranded, 12ull << 30, 32607ull << 20);
+        std::printf("DONE %llu\n", static_cast<unsigned long long>(w.sent()));
+        std::fflush(stdout);
+        if (stay == "1") w.wait_for_end();
         return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "worker: %s\n", e.what());
+        return 1;
     }
-
-    if (stay) std::this_thread::sleep_for(std::chrono::seconds(60));
-    else conn.send_frame(MsgKind::Close, {});
-    return 0;
 }

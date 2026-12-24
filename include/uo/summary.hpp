@@ -45,6 +45,7 @@ struct UtilizationVector {
     std::uint64_t usable_capacity_time{0};
     std::uint64_t fit_qualified_capacity_time{0};
     Tick window_span{0};
+    Tick unknown_busy_time{0};   // busy, and nothing says whether it was useful
 };
 
 // A ratio with an explicit numerator/denominator. With no denominator the ratio is
@@ -83,7 +84,9 @@ struct Contribution {
     Provenance provenance{Provenance::Unknown};
 };
 
-// Headline-vs-useful gap. Every ratio exposes numerator/denominator.
+// Headline-vs-useful gap. Every ratio exposes numerator/denominator. Without any
+// evidence for the window only `unknown` is defined; without useful-work evidence the
+// useful and non-useful shares are not defined, and gap_points is 0.
 struct UtilizationGap {
     DeviceId device;
     Tick window_begin{0};

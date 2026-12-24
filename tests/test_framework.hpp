@@ -24,9 +24,10 @@ inline void check(bool c, const char* expr, const char* file, int line) {
         std::printf("  FAIL %s:%d: %s\n", file, line, expr);
     }
 }
-inline int run_all() {
+inline int run_all(const std::string& only = "") {
     int total = 0, failed = 0;
     for (auto& [name, f] : registry()) {
+        if (!only.empty() && name != only) continue;
         failures() = 0;
         std::printf("[ RUN ] %s\n", name.c_str());
         try { f(); }
@@ -42,7 +43,7 @@ inline int run_all() {
         ++total;
     }
     std::printf("==== %d tests, %d failed ====\n", total, failed);
-    return failed == 0 ? 0 : 1;
+    return failed == 0 && total != 0 ? 0 : 1;
 }
 } // namespace test
 

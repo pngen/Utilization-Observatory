@@ -4,6 +4,7 @@
 #include "uo/time.hpp"
 #include "uo/view.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -26,7 +27,8 @@ static Observation make(ObservationId id, ObservationType type, Tick b, Tick e,
 }
 
 static std::string path(const std::string& name) {
-    return (std::filesystem::temp_directory_path() / name).string();
+    static const std::string run = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    return (std::filesystem::temp_directory_path() / (run + "_" + name)).string();
 }
 
 static void write_all(const std::string& p, const std::vector<char>& bytes) {

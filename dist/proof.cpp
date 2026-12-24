@@ -1,199 +1,165 @@
 // Utilization Observatory : distributed proof runner (real OS processes + TCP).
-// Spawns a coordinator and workers, drives scenarios, verifies via queries and by
-// sending observations as a client. Copyright 2026 Summon Software Labs. Apache-2.0.
+//   uo_distributed_proof [directory of the executables]
+// Starts a coordinator and workers, drives scenarios, and verifies via queries and by
+// sending observations as a client. Every check waits for an answer, a line or the end of
+// a process, never for a time. Copyright 2026 Summon Software Labs. Apache-2.0.
+#include "process.hpp"
 #include "protocol.hpp"
-#include "uo/codec.hpp"
 #include "uo/model.hpp"
 #include "uo/observation.hpp"
 #include "uo/time.hpp"
-#define NOMINMAX
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
 #include <chrono>
 #include <cstdio>
-#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace uo;
 using namespace uo::dist;
+namespace fs = std::filesystem;
 
-static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+namespace {
+int g_pass = 0, g_fail = 0;
+void report(const char* name, bool ok) {
+    std::printf("Scenario %s: %s\n", name, ok ? "PASS" : "FAIL");
+    std::fflush(stdout);
+    ++(ok ? g_pass : g_fail);
+}
 
-static HANDLE run_process(const std::string& exe, const std::string& args) {
-    std::string cmd = "\"" + exe + "\" " + args;
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::vector<char> buf(cmd.begin(), cmd.end());
-    buf.push_back('\0');
-    if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        std::printf("spawn failed: %s\n", cmd.c_str());
-        return nullptr;
+std::string g_dir;
+std::string exe(const char* name) {
+#ifdef _WIN32
+    return (fs::path(g_dir) / (std::string(name) + ".exe")).string();
+#else
+    return (fs::path(g_dir) / name).string();
+#endif
+}
+
+struct CoordinatorProcess : Process {
+    explicit CoordinatorProcess(const std::string& state) : Process(exe("uo_coordinator"), {"0", state}) {
+        if (!parse_number(line("PORT "), port) || !parse_number(line("EPOCH "), epoch)) throw std::runtime_error("unexpected coordinator output");
     }
-    CloseHandle(pi.hThread);
-    return pi.hProcess;
-}
+    std::uint16_t port{0};
+    std::uint64_t epoch{0};
+};
+struct WorkerProcess : Process {
+    WorkerProcess(std::uint16_t port, int id, int boot, const char* mode, bool stay)
+        : Process(exe("uo_worker"), {std::to_string(port), std::to_string(id), std::to_string(boot), mode, stay ? "1" : "0"}) {}
+    std::uint64_t done() { std::uint64_t n = 0; parse_number(line("DONE "), n); return n; }
+};
 
-static SOCKET connect_to(int port) {
-    SOCKET s = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return INVALID_SOCKET;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(static_cast<u_short>(port));
-    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) { ::closesocket(s); return INVALID_SOCKET; }
-    return s;
-}
-
-static bool send_observation(int port, const Observation& o) {
-    SOCKET s = connect_to(port);
-    if (s == INVALID_SOCKET) return false;
-    FramedConnection conn((std::uintptr_t)s);
-    std::vector<std::uint8_t> pay;
-    encode_observation(pay, o);
-    bool ok = conn.send_frame(MsgKind::Observation, pay);
-    conn.send_frame(MsgKind::Close, {});
-    return ok;
-}
-
-static bool query_snapshot(int port, SnapshotPayload& sp) {
-    SOCKET s = connect_to(port);
-    if (s == INVALID_SOCKET) return false;
-    FramedConnection conn((std::uintptr_t)s);
-    if (!conn.send_frame(MsgKind::Query, {})) return false;
-    Frame f;
-    bool closed = false;
-    if (!conn.recv_frame(f, closed) || f.kind != MsgKind::Snapshot || f.body.size() < 52) return false;
-    std::size_t off = 0;
-    sp.accepted = get_u64(f.body, off);
-    sp.busy_ns = get_u64(f.body, off);
-    sp.useful_ns = get_u64(f.body, off);
-    sp.reserved_ns = get_u64(f.body, off);
-    sp.stranded_ns = get_u64(f.body, off);
-    sp.digest = get_u64(f.body, off);
-    sp.sources = get_u32(f.body, off);
-    std::memcpy(sp.text, f.body.data() + off, std::min(f.body.size() - off, sizeof(sp.text) - 1));
-    sp.text[sizeof(sp.text) - 1] = '\0';
-    conn.send_frame(MsgKind::Close, {});
-    return true;
-}
-
-static Observation make_client_obs(ObservationId id, CoordinatorEpoch epoch, std::uint32_t wid,
-                                   std::uint64_t boot, StateCategory cat) {
+Observation sample(std::uint64_t id, std::uint64_t epoch, std::uint64_t worker, std::uint64_t boot) {
     Observation o;
-    o.id = id; o.coordinator_epoch = epoch; o.type = ObservationType::DeviceSample;
-    o.begin = 90000; o.end = 90000;
-    o.source = SourceId(wid); o.source_generation = SourceGeneration(1);
-    o.worker = WorkerId(wid); o.worker_boot = WorkerBootId(boot);
+    o.id = ObservationId(id); o.coordinator_epoch = CoordinatorEpoch(epoch); o.type = ObservationType::DeviceSample;
+    o.begin = SteadyClock().now_tick(); o.end = o.begin;
+    o.source = SourceId(worker); o.source_generation = SourceGeneration(1);
+    o.worker = WorkerId(worker); o.worker_boot = WorkerBootId(boot);
     o.device = DeviceId(1); o.device_generation = DeviceGeneration(1);
-    o.state = cat;
     o.percent = 10.0;
     return o;
 }
 
+void prove(const std::string& state) {
+    auto coordinator = std::make_unique<CoordinatorProcess>(state);
+    Client ctl(coordinator->port);
+    report("coordinator up", ctl.query().accepted == 0);
+
+    auto a = std::make_unique<WorkerProcess>(coordinator->port, 11, 111, "active", true);
+    auto idle = std::make_unique<WorkerProcess>(coordinator->port, 22, 222, "idle", true);
+    const std::uint64_t sent = a->done() + idle->done();
+    SnapshotPayload s = ctl.query();
+    report("A active+idle", sent == 41 && s.accepted == 41 && s.busy_ns == 20 * 500 && s.useful_ns == 20 * 500 && s.sources == 2 && s.connected_sources == 2);
+
+    WorkerProcess retry(coordinator->port, 66, 666, "retry", false);
+    const bool retried = retry.done() == 20 && retry.wait() == 0;
+    s = ctl.query();
+    report("B retry/useful gap", retried && s.retry_ns == 5 * 400 && s.useful_ns == 20 * 500 + 5 * 400 && s.busy_ns == s.useful_ns + s.retry_ns);
+
+    // Nobody speaks without a hello, twice, or in the name of another.
+    {
+        Client other(coordinator->port);
+        report("C needs a hello", other.send(sample(1, coordinator->epoch, 11, 111)) == StatusCode::StaleAuthority);
+        report("C live boot refused", other.hello(11, 111) != StatusCode::Ok);
+        report("C own identity", other.hello(77, 1) == StatusCode::Ok && other.hello(78, 1) != StatusCode::Ok);
+        report("C foreign source refused", other.send(sample(2, other.epoch, 11, 111)) == StatusCode::StaleAuthority);
+        report("C duplicate reject", other.send(sample(3, other.epoch, 77, 1)) == StatusCode::Ok && other.send(sample(3, other.epoch, 77, 1)) == StatusCode::DuplicateObservation);
+        report("C worker cannot shut down", other.shutdown() != StatusCode::Ok);
+    }
+
+    // Kill worker 33 (real OS process death); a fresh boot takes over, the old one is over.
+    auto c = std::make_unique<WorkerProcess>(coordinator->port, 33, 333, "active", true);
+    c->done();
+    c->kill();
+    c = std::make_unique<WorkerProcess>(coordinator->port, 33, 444, "active", true);
+    report("C fresh boot", c->done() == 40);
+    {
+        const std::uint64_t accepted = ctl.query().accepted;
+        Client stale(coordinator->port);
+        report("C worker-death stale-reject", stale.hello(33, 333) != StatusCode::Ok && stale.send(sample(4, stale.epoch, 33, 333)) == StatusCode::StaleAuthority);
+        report("C nothing recorded", ctl.query().accepted == accepted);
+        report("C old boot of a process", WorkerProcess(coordinator->port, 33, 333, "once", false).wait() == 3);
+    }
+
+    WorkerProcess reserved(coordinator->port, 44, 440, "reserved", false), stranded(coordinator->port, 55, 550, "stranded", false);
+    report("D workers done", reserved.wait() == 0 && stranded.wait() == 0);
+    s = ctl.query();
+    report("D reserved distinct", s.reserved_ns == 5000 && s.busy_ns == 60 * 500 + 10 * 400);
+    report("D stranded distinct", s.stranded_bytes == 12ull << 30);
+
+    {
+        Client bad(coordinator->port);
+        bad.send_raw(std::vector<std::uint8_t>(64, 0x5A));
+        bad.wait_for_end();
+        report("F malformed frame", ctl.query().accepted == s.accepted);
+    }
+
+    // Coordinator restart: the history survives, nobody is current any more.
+    coordinator->kill();
+    report("E workers end", a->wait() == 0 && idle->wait() == 0 && c->wait() == 0);
+    const std::uint64_t epoch = coordinator->epoch;
+    coordinator = std::make_unique<CoordinatorProcess>(state);
+    Client next(coordinator->port);
+    const SnapshotPayload after = next.query();
+    report("E epoch advances", coordinator->epoch == epoch + 1 && after.epoch == epoch + 1);
+    report("E history survives", after.accepted == s.accepted && after.busy_ns == s.busy_ns && after.digest == s.digest && after.digest != 0);
+    report("E revalidation required", after.sources == s.sources && after.connected_sources == 0);
+    {
+        Client back(coordinator->port);
+        report("E old boot refused", back.hello(33, 444) != StatusCode::Ok);
+        report("E fresh boot", back.hello(33, 445) == StatusCode::Ok && back.epoch == epoch + 1);
+        report("E old-epoch reject", back.send(sample(5, epoch, 33, 445)) == StatusCode::StaleAuthority);
+        report("E current epoch", back.send(sample(5, epoch + 1, 33, 445)) == StatusCode::Ok && next.query().connected_sources == 1);
+    }
+    report("shutdown", next.shutdown() == StatusCode::Ok && coordinator->wait() == 0);
+
+    // A state that cannot be read is not started over.
+    fs::resize_file(state, fs::file_size(state) - 1);
+    const auto size = fs::file_size(state);
+    Process broken(exe("uo_coordinator"), {"0", state});
+    report("damaged state left alone", broken.wait() == 1 && fs::file_size(state) == size);
+}
+} // namespace
+
 int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("proof: start\n");
-    WSADATA w; WSAStartup(MAKEWORD(2, 2), &w);
-    if (argc < 6) { std::printf("usage: uo_distributed_proof <coordinator> <worker> <port> <persist> <mode>\n"); return 1; }
-    const std::string coord = argv[1], wk = argv[2];
-    int port = std::atoi(argv[3]);
-    const std::string persist = argv[4];
-    const std::string mode = argv[5];
-
-    int pass = 0, fail = 0;
-    auto report = [&](const char* name, bool ok) { std::printf("Scenario %-14s: %s\n", name, ok ? "PASS" : "FAIL"); std::fflush(stdout); (ok ? pass : fail)++; };
-
-    // Every worker the proof starts is terminated before it returns; the
-    // looping workers would otherwise outlive the proof and keep reconnecting.
-    std::vector<HANDLE> workers;
-    auto start_worker = [&](const std::string& args) { HANDLE h = run_process(wk, args); if (h) workers.push_back(h); return h; };
-
-    // Start coordinator (incarnation 1).
-    HANDLE coord_h = run_process(coord, std::to_string(port) + " \"" + persist + "\"");
-    sleep_ms(800);
-
-    SnapshotPayload sp;
-    bool coord_up = query_snapshot(port, sp);
-    report("coordinator up", coord_up);
-
-    if (mode == "A" || mode == "all") {
-        HANDLE wa = start_worker(std::to_string(port) + " 11 111 active 1");
-        HANDLE wb = start_worker(std::to_string(port) + " 22 222 idle 1");
-        sleep_ms(1200);
-        SnapshotPayload sp2;
-        if (query_snapshot(port, sp2)) {
-            bool ok = sp2.accepted >= 2 && sp2.busy_ns > 0 && sp2.useful_ns > 0 && sp2.sources >= 1;
-            report("A active+idle", ok);
-        } else report("A active+idle", false);
-        (void)wa; (void)wb;
+#ifdef _WIN32
+    char self[MAX_PATH + 1] = {};
+    GetModuleFileNameA(nullptr, self, MAX_PATH);
+#else
+    const char* self = argv[0];
+#endif
+    g_dir = argc > 1 ? argv[1] : fs::absolute(self).parent_path().string();
+    const std::string state = (fs::temp_directory_path() / ("uo_proof_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".uobs")).string();
+    try {
+        Network net;
+        prove(state);
+    } catch (const std::exception& e) {
+        std::printf("%s\n", e.what());
+        report("the proof ran to its end", false);
     }
-
-    if (mode == "C" || mode == "all") {
-        HANDLE wc = start_worker(std::to_string(port) + " 33 333 active 1");
-        sleep_ms(800);
-        SnapshotPayload before;
-        query_snapshot(port, before);
-        // Kill worker C (real OS process death).
-        TerminateProcess(wc, 0);
-        sleep_ms(800);
-        // Fresh-boot worker C' reconnects.
-        HANDLE wc2 = start_worker(std::to_string(port) + " 33 444 active 1");
-        sleep_ms(800);
-        // Stale-boot replay (old boot 333) must be rejected: accepted unchanged.
-        SnapshotPayload s1; query_snapshot(port, s1);
-        send_observation(port, make_client_obs(ObservationId(7777), CoordinatorEpoch(2), 33, 333, StateCategory::UsefulExecution));
-        sleep_ms(300);
-        SnapshotPayload s2; query_snapshot(port, s2);
-        report("C worker-death stale-reject", s2.accepted == s1.accepted);
-        // Duplicate rejection: accepted unchanged after resending a known id.
-        // 33000000 is an id worker C' (33, boot 444) has already published; resending it must be rejected as a duplicate.
-        send_observation(port, make_client_obs(ObservationId(33000000), CoordinatorEpoch(2), 33, 444, StateCategory::UsefulExecution));
-        SnapshotPayload s3; query_snapshot(port, s3);
-        report("C duplicate reject", s3.accepted == s2.accepted);
-        (void)wc2;
-    }
-
-    if (mode == "D" || mode == "all") {
-        HANDLE wr = start_worker(std::to_string(port) + " 44 444 reserved 0");
-        HANDLE ws = start_worker(std::to_string(port) + " 55 555 stranded 0");
-        sleep_ms(1500);
-        SnapshotPayload sd; query_snapshot(port, sd);
-        std::printf("  D reserved_ns=%llu stranded_ns=%llu\n", (unsigned long long)sd.reserved_ns, (unsigned long long)sd.stranded_ns);
-        report("D reserved distinct", sd.reserved_ns > 0);
-        report("D stranded distinct", sd.stranded_ns > 0);
-        (void)wr; (void)ws;
-    }
-
-    if (mode == "E" || mode == "all") {
-        // Coordinator restart.
-        TerminateProcess(coord_h, 0);
-        sleep_ms(1000);
-        HANDLE coord2 = run_process(coord, std::to_string(port) + " \"" + persist + "\"");
-        sleep_ms(1200);
-        // Historical summary survives the restart (loaded from persistence).
-        SnapshotPayload sh; bool up = query_snapshot(port, sh);
-        report("E restart up", up);
-        report("E history survives", up && sh.busy_ns > 0);
-        // Old-epoch traffic (epoch 1) must reject: accepted unchanged.
-        SnapshotPayload e1; query_snapshot(port, e1);
-        send_observation(port, make_client_obs(ObservationId(8888), CoordinatorEpoch(1), 33, 333, StateCategory::UsefulExecution));
-        sleep_ms(300);
-        SnapshotPayload e2; query_snapshot(port, e2);
-        report("E old-epoch reject", e2.accepted == e1.accepted);
-        coord_h = coord2;
-    }
-
-    if (mode == "F" || mode == "all") {
-        SnapshotPayload sf; query_snapshot(port, sf);
-        report("F snapshot/digest", sf.digest != 0);
-    }
-
-    std::printf("=== Distributed result: %d pass, %d fail ===\n", pass, fail);
-    TerminateProcess(coord_h, 0);
-    for (HANDLE h : workers) { TerminateProcess(h, 0); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
-    return fail == 0 ? 0 : 1;
+    std::error_code ec;
+    fs::remove(state, ec);
+    std::printf("=== Distributed result: %d pass, %d fail ===\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
 }
